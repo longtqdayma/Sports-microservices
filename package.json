@@ -1,0 +1,24 @@
+{
+  "name": "voltgo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "VoltGo - EV Charging Booking & Payment platform (microservices, MoMo partner integration)",
+  "workspaces": [
+    "packages/*",
+    "services/*"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "up": "docker compose -f infra/docker-compose.yml --env-file .env up -d --build",
+    "down": "docker compose -f infra/docker-compose.yml --env-file .env down -v",
+    "logs": "docker compose -f infra/docker-compose.yml logs -f --tail=100",
+    "demo": "bash scripts/demo-e2e.sh",
+    "test": "node tests/signature.test.mjs && node tests/momo-flow.test.mjs && node tests/e2e.test.mjs",
+    "test:signature": "node tests/signature.test.mjs",
+    "test:momo": "node tests/momo-flow.test.mjs",
+    "test:e2e": "node tests/e2e.test.mjs"
+  }
+}

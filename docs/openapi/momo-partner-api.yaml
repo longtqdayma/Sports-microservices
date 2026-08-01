@@ -1,0 +1,194 @@
+openapi: 3.0.3
+info:
+  title: MoMo AIO v2 — Partner API (contract mà VoltGo tiêu thụ)
+  version: "2.0.0"
+  description: |
+    Đặc tả contract của đối tác thanh toán MoMo mà VoltGo tích hợp, đồng thời là
+    contract mà `momo-mock-service` hiện thực. Nhờ trùng khớp tuyệt đối, việc
+    chuyển từ mock sang sandbox thật chỉ là đổi biến môi trường `MOMO_ENDPOINT`.
+
+    ## Cơ chế chữ ký
+    `HMAC-SHA256(rawString, secretKey)` — hex thường. `rawString` ghép theo
+    **thứ tự trường cố định** (không phải sắp xếp alphabet ngẫu nhiên):
+
+    | Thao tác | Thứ tự trường |
+    |---|---|
+    | create | accessKey, amount, extraData, ipnUrl, orderId, orderInfo, partnerCode, redirectUrl, requestId, requestType |
+    | query  | accessKey, orderId, partnerCode, requestId |
+    | refund | accessKey, amount, description, orderId, partnerCode, requestId, transId |
+    | ipn    | accessKey, amount, extraData, message, orderId, orderInfo, orderType, partnerCode, payType, requestId, responseTime, resultCode, transId |
+
+    ## Bảng resultCode chính
+    | Mã | Ý nghĩa | VoltGo ánh xạ |
+    |---|---|---|
+    | 0 | Thành công | SUCCEEDED |
+    | 20 | Sai định dạng chữ ký | (từ chối) |
+    | 21 | partnerCode không hợp lệ | (từ chối) |
+    | 1000, 1001, 9000 | Đang xử lý / chờ người dùng | PENDING |
+    | 1005 | Hết hạn hoặc không tồn tại | EXPIRED |
+    | 1006 | Người dùng từ chối | FAILED |
+    | 1007 | Hoàn tiền vượt hạn mức | FAILED |
+
+servers:
+  - { url: "https://test-payment.momo.vn", description: MoMo sandbox thật }
+  - { url: "http://momo-mock:3004", description: Mock nội bộ (mặc định) }
+
+paths:
+  /v2/gateway/api/create:
+    post:
+      summary: Khởi tạo giao dịch
+      description: |
+        Idempotent theo `orderId`: gọi lại với cùng `orderId` trả về trạng thái
+        mới nhất thay vì tạo giao dịch mới. VoltGo tận dụng đặc tính này để retry
+        an toàn khi timeout mạng.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [partnerCode, requestId, orderId, amount, orderInfo, redirectUrl, ipnUrl, requestType, signature]
+              properties:
+                partnerCode: { type: string }
+                partnerName: { type: string }
+                storeId: { type: string }
+                requestId: { type: string, description: "Duy nhất mỗi lần gọi" }
+                orderId: { type: string, description: "Duy nhất tuyệt đối theo merchant" }
+                amount: { type: string, description: "VND, dạng chuỗi số nguyên. 1.000 – 50.000.000" }
+                orderInfo: { type: string }
+                redirectUrl: { type: string, format: uri }
+                ipnUrl: { type: string, format: uri }
+                requestType: { type: string, enum: [captureWallet, payWithATM, payWithCC] }
+                extraData: { type: string, description: "Chuỗi rỗng hoặc Base64(JSON)" }
+                autoCapture: { type: boolean, default: true }
+                lang: { type: string, enum: [vi, en] }
+                signature: { type: string }
+      responses:
+        "200":
+          description: "Kết quả (kể cả lỗi nghiệp vụ đều trả 200; xem resultCode)"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  partnerCode: { type: string }
+                  orderId: { type: string }
+                  requestId: { type: string }
+                  amount: { type: integer }
+                  responseTime: { type: integer, format: int64 }
+                  message: { type: string }
+                  resultCode: { type: integer }
+                  payUrl: { type: string }
+                  deeplink: { type: string }
+                  qrCodeUrl: { type: string }
+
+  /v2/gateway/api/query:
+    post:
+      summary: Truy vấn trạng thái giao dịch
+      description: VoltGo dùng cho tiến trình đối soát (reconciliation) khi IPN thất lạc.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [partnerCode, requestId, orderId, signature]
+              properties:
+                partnerCode: { type: string }
+                requestId: { type: string }
+                orderId: { type: string }
+                lang: { type: string }
+                signature: { type: string }
+      responses:
+        "200":
+          description: Trạng thái hiện tại
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  orderId: { type: string }
+                  amount: { type: integer }
+                  transId: { type: integer, format: int64 }
+                  resultCode: { type: integer }
+                  message: { type: string }
+                  payType: { type: string }
+                  responseTime: { type: integer, format: int64 }
+                  signature: { type: string }
+
+  /v2/gateway/api/refund:
+    post:
+      summary: Hoàn tiền (hỗ trợ hoàn một phần)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [partnerCode, orderId, requestId, amount, transId, signature]
+              properties:
+                partnerCode: { type: string }
+                orderId: { type: string }
+                requestId: { type: string }
+                amount: { type: string }
+                transId: { type: string, description: "transId của giao dịch gốc" }
+                description: { type: string }
+                lang: { type: string }
+                signature: { type: string }
+      responses:
+        "200":
+          description: Kết quả hoàn tiền
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  orderId: { type: string }
+                  amount: { type: integer }
+                  transId: { type: integer, format: int64, description: "transId của lệnh hoàn" }
+                  resultCode: { type: integer }
+                  message: { type: string }
+
+  /mock/settle:
+    post:
+      summary: "[Chỉ có ở mock] Giả lập người dùng bấm thanh toán/huỷ"
+      description: Cho phép script demo và CI điều khiển kết quả mà không cần mở trình duyệt.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                orderId: { type: string }
+                resultCode: { type: integer, description: "0 = thành công, 1006 = người dùng huỷ" }
+      responses:
+        "200": { description: Đã settle và đẩy IPN }
+        "404": { description: Không tìm thấy orderId }
+
+  /mock/chaos:
+    post:
+      summary: "[Chỉ có ở mock] Tiêm lỗi để kiểm thử khả năng chống chịu"
+      description: |
+        Dùng để chứng minh các cơ chế resilience hoạt động thật:
+        - `dropIpn` → kiểm thử reconciliation job
+        - `duplicateIpn` → kiểm thử khử trùng lặp
+        - `latencyMs`, `failCreateRate` → kiểm thử timeout, retry, circuit breaker
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                failCreateRate: { type: number, minimum: 0, maximum: 1 }
+                latencyMs: { type: integer }
+                ipnDelayMs: { type: integer }
+                duplicateIpn: { type: boolean }
+                dropIpn: { type: boolean }
+      responses:
+        "200": { description: Cấu hình chaos hiện tại }
+
+  /mock/transactions:
+    get:
+      summary: "[Chỉ có ở mock] Liệt kê giao dịch trong bộ nhớ"
+      responses:
+        "200": { description: Danh sách giao dịch }

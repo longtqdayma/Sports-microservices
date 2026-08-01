@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: voltgo
+  labels: { name: voltgo, "pod-security.kubernetes.io/enforce": baseline }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: voltgo-observability
+  labels: { name: voltgo-observability }
+---
+# Chặn traffic Đông-Tây không mong muốn: chỉ Kong mới được vào service,
+# và chỉ booking-service mới gọi được /internal của station & payment.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny-ingress, namespace: voltgo }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-internal-mesh, namespace: voltgo }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/part-of: voltgo } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app.kubernetes.io/part-of: voltgo } }
+        - namespaceSelector: { matchLabels: { name: voltgo-observability } }
+      ports:
+        - { protocol: TCP, port: 3001 }
+        - { protocol: TCP, port: 3002 }
+        - { protocol: TCP, port: 3003 }
+        - { protocol: TCP, port: 3004 }
+        - { protocol: TCP, port: 3005 }

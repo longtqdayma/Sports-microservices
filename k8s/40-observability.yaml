@@ -1,0 +1,338 @@
+# =============================================================================
+# Observability stack trên K8s
+#   Metrics : Prometheus (service discovery qua pod annotation) + Grafana
+#   Logs    : Fluent Bit DaemonSet -> Elasticsearch -> Kibana  (EFK)
+# Trên AWS thật, có thể thay bằng: Amazon Managed Prometheus + Amazon Managed
+# Grafana + OpenSearch Service (giữ nguyên Fluent Bit làm shipper).
+# =============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: prometheus, namespace: voltgo-observability }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: prometheus }
+rules:
+  - apiGroups: [""]
+    resources: [nodes, nodes/proxy, nodes/metrics, services, endpoints, pods]
+    verbs: [get, list, watch]
+  - nonResourceURLs: ["/metrics", "/metrics/cadvisor"]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: prometheus }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: prometheus }
+subjects: [{ kind: ServiceAccount, name: prometheus, namespace: voltgo-observability }]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: prometheus-config, namespace: voltgo-observability }
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      external_labels: { cluster: voltgo-eks }
+    scrape_configs:
+      # Tự khám phá pod có annotation prometheus.io/scrape=true
+      - job_name: kubernetes-pods
+        kubernetes_sd_configs: [{ role: pod }]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+            action: replace
+            target_label: __metrics_path__
+            regex: (.+)
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            target_label: service
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+      - job_name: kubernetes-nodes-cadvisor
+        scheme: https
+        tls_config: { ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt, insecure_skip_verify: true }
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs: [{ role: node }]
+        relabel_configs:
+          - action: labelmap
+            regex: __meta_kubernetes_node_label_(.+)
+          - target_label: __address__
+            replacement: kubernetes.default.svc:443
+          - source_labels: [__meta_kubernetes_node_name]
+            regex: (.+)
+            target_label: __metrics_path__
+            replacement: /api/v1/nodes/$1/proxy/metrics/cadvisor
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: prometheus, namespace: voltgo-observability }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app.kubernetes.io/name: prometheus } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: prometheus } }
+    spec:
+      serviceAccountName: prometheus
+      securityContext: { runAsUser: 65534, fsGroup: 65534 }
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.54.1
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=15d
+          ports: [{ name: http, containerPort: 9090 }]
+          resources:
+            requests: { memory: 1Gi, cpu: 250m }
+            limits: { memory: 2Gi, cpu: 1000m }
+          volumeMounts:
+            - { name: config, mountPath: /etc/prometheus }
+            - { name: data, mountPath: /prometheus }
+      volumes:
+        - { name: config, configMap: { name: prometheus-config } }
+        - { name: data, persistentVolumeClaim: { claimName: prometheus-data } }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: prometheus-data, namespace: voltgo-observability }
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: gp3
+  resources: { requests: { storage: 30Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: prometheus, namespace: voltgo-observability }
+spec:
+  selector: { app.kubernetes.io/name: prometheus }
+  ports: [{ name: http, port: 9090, targetPort: http }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: grafana, namespace: voltgo-observability }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app.kubernetes.io/name: grafana } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: grafana } }
+    spec:
+      securityContext: { runAsUser: 472, fsGroup: 472 }
+      containers:
+        - name: grafana
+          image: grafana/grafana:11.2.0
+          ports: [{ name: http, containerPort: 3000 }]
+          env:
+            - { name: GF_SECURITY_ADMIN_PASSWORD, value: admin }
+            - { name: GF_USERS_ALLOW_SIGN_UP, value: "false" }
+          resources:
+            requests: { memory: 256Mi, cpu: 100m }
+            limits: { memory: 512Mi, cpu: 500m }
+          volumeMounts:
+            - { name: provisioning, mountPath: /etc/grafana/provisioning/datasources }
+            - { name: dashboards-cfg, mountPath: /etc/grafana/provisioning/dashboards }
+            - { name: dashboards, mountPath: /var/lib/grafana/dashboards }
+      volumes:
+        - { name: provisioning, configMap: { name: grafana-datasources } }
+        - { name: dashboards-cfg, configMap: { name: grafana-dashboards-config } }
+        - { name: dashboards, configMap: { name: grafana-dashboards } }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: grafana-datasources, namespace: voltgo-observability }
+data:
+  datasources.yml: |
+    apiVersion: 1
+    datasources:
+      - { name: Prometheus, type: prometheus, access: proxy, url: http://prometheus:9090, isDefault: true }
+      - name: Elasticsearch
+        type: elasticsearch
+        access: proxy
+        url: http://elasticsearch:9200
+        database: "voltgo-*"
+        jsonData: { index: "voltgo-*", timeField: "@timestamp", esVersion: "8.0.0", logMessageField: msg, logLevelField: level }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: grafana-dashboards-config, namespace: voltgo-observability }
+data:
+  dashboards.yml: |
+    apiVersion: 1
+    providers:
+      - { name: VoltGo, orgId: 1, folder: VoltGo, type: file, options: { path: /var/lib/grafana/dashboards } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: grafana, namespace: voltgo-observability }
+spec:
+  selector: { app.kubernetes.io/name: grafana }
+  ports: [{ name: http, port: 3000, targetPort: http }]
+---
+# ------------------------------- EFK: Elasticsearch -------------------------
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: elasticsearch, namespace: voltgo-observability }
+spec:
+  serviceName: elasticsearch
+  replicas: 1
+  selector: { matchLabels: { app.kubernetes.io/name: elasticsearch } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: elasticsearch } }
+    spec:
+      initContainers:
+        - name: fix-permissions
+          image: busybox:1.36
+          command: ["sh", "-c", "chown -R 1000:1000 /usr/share/elasticsearch/data"]
+          securityContext: { runAsUser: 0 }
+          volumeMounts: [{ name: data, mountPath: /usr/share/elasticsearch/data }]
+        - name: increase-vm-max-map
+          image: busybox:1.36
+          command: ["sysctl", "-w", "vm.max_map_count=262144"]
+          securityContext: { privileged: true }
+      containers:
+        - name: elasticsearch
+          image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+          ports: [{ name: http, containerPort: 9200 }]
+          env:
+            - { name: discovery.type, value: single-node }
+            - { name: xpack.security.enabled, value: "false" }
+            - { name: ES_JAVA_OPTS, value: "-Xms1g -Xmx1g" }
+          resources:
+            requests: { memory: 2Gi, cpu: 500m }
+            limits: { memory: 3Gi, cpu: 1500m }
+          volumeMounts: [{ name: data, mountPath: /usr/share/elasticsearch/data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: gp3
+        resources: { requests: { storage: 50Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: elasticsearch, namespace: voltgo-observability }
+spec:
+  selector: { app.kubernetes.io/name: elasticsearch }
+  ports: [{ name: http, port: 9200, targetPort: http }]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: fluent-bit, namespace: voltgo-observability }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: fluent-bit }
+rules:
+  - apiGroups: [""]
+    resources: [pods, namespaces]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: fluent-bit }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: fluent-bit }
+subjects: [{ kind: ServiceAccount, name: fluent-bit, namespace: voltgo-observability }]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: fluent-bit-config, namespace: voltgo-observability }
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Flush        2
+        Log_Level    info
+        Parsers_File parsers.conf
+        HTTP_Server  On
+        HTTP_Listen  0.0.0.0
+        HTTP_Port    2020
+    [INPUT]
+        Name              tail
+        Tag               kube.*
+        Path              /var/log/containers/*voltgo*.log
+        Parser            cri
+        DB                /var/log/flb_kube.db
+        Mem_Buf_Limit     20MB
+        Skip_Long_Lines   On
+    [FILTER]
+        Name                kubernetes
+        Match               kube.*
+        Kube_URL            https://kubernetes.default.svc:443
+        Merge_Log           On
+        Merge_Log_Key       app
+        Keep_Log            Off
+        K8S-Logging.Parser  On
+        K8S-Logging.Exclude On
+    [OUTPUT]
+        Name             es
+        Match            kube.*
+        Host             elasticsearch
+        Port             9200
+        Logstash_Format  On
+        Logstash_Prefix  voltgo
+        Suppress_Type_Name On
+        Retry_Limit      5
+  parsers.conf: |
+    [PARSER]
+        Name        cri
+        Format      regex
+        Regex       ^(?<time>[^ ]+) (?<stream>stdout|stderr) (?<logtag>[^ ]*) (?<message>.*)$
+        Time_Key    time
+        Time_Format %Y-%m-%dT%H:%M:%S.%L%z
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: fluent-bit, namespace: voltgo-observability }
+spec:
+  selector: { matchLabels: { app.kubernetes.io/name: fluent-bit } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: fluent-bit } }
+    spec:
+      serviceAccountName: fluent-bit
+      tolerations: [{ operator: Exists }]
+      containers:
+        - name: fluent-bit
+          image: fluent/fluent-bit:3.1
+          ports: [{ name: metrics, containerPort: 2020 }]
+          resources:
+            requests: { memory: 100Mi, cpu: 50m }
+            limits: { memory: 250Mi, cpu: 200m }
+          volumeMounts:
+            - { name: varlog, mountPath: /var/log, readOnly: true }
+            - { name: varlibdockercontainers, mountPath: /var/lib/docker/containers, readOnly: true }
+            - { name: config, mountPath: /fluent-bit/etc/ }
+      volumes:
+        - { name: varlog, hostPath: { path: /var/log } }
+        - { name: varlibdockercontainers, hostPath: { path: /var/lib/docker/containers } }
+        - { name: config, configMap: { name: fluent-bit-config } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: kibana, namespace: voltgo-observability }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app.kubernetes.io/name: kibana } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: kibana } }
+    spec:
+      containers:
+        - name: kibana
+          image: docker.elastic.co/kibana/kibana:8.15.0
+          ports: [{ name: http, containerPort: 5601 }]
+          env: [{ name: ELASTICSEARCH_HOSTS, value: http://elasticsearch:9200 }]
+          resources:
+            requests: { memory: 1Gi, cpu: 250m }
+            limits: { memory: 2Gi, cpu: 1000m }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: kibana, namespace: voltgo-observability }
+spec:
+  selector: { app.kubernetes.io/name: kibana }
+  ports: [{ name: http, port: 5601, targetPort: http }]

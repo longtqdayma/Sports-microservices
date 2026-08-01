@@ -1,0 +1,141 @@
+# =============================================================================
+# Kong API Gateway — DB-less (declarative). Toàn bộ traffic Bắc-Nam đi qua đây.
+#
+# Trách nhiệm tại edge:
+#   1. Xác thực JWT RS256 do Keycloak phát hành (plugin jwt)
+#   2. Rate limiting / request size limiting  (chống lạm dụng)
+#   3. CORS, correlation-id, response transform
+#   4. Định tuyến tới upstream service, tách riêng route webhook công khai
+# =============================================================================
+_format_version: "3.0"
+_transform: true
+
+services:
+  # ----------------------------- station-service -----------------------------
+  - name: station-service
+    url: http://station-service:3001
+    connect_timeout: 3000
+    read_timeout: 10000
+    retries: 2
+    routes:
+      - name: stations-route
+        paths: ["/api/v1/stations", "/api/v1/connectors"]
+        strip_path: false
+        methods: ["GET", "OPTIONS"]
+    plugins:
+      - name: jwt
+        config:
+          claims_to_verify: ["exp"]
+          key_claim_name: iss
+          run_on_preflight: false
+      - name: rate-limiting
+        config: { minute: 300, policy: local, fault_tolerant: true }
+
+  # ----------------------------- booking-service -----------------------------
+  - name: booking-service
+    url: http://booking-service:3002
+    connect_timeout: 3000
+    read_timeout: 20000        # đủ dài cho saga gọi payment -> MoMo
+    retries: 0                 # KHÔNG retry: tạo booking không idempotent ở tầng GW
+    routes:
+      - name: bookings-route
+        paths: ["/api/v1/bookings"]
+        strip_path: false
+    plugins:
+      - name: jwt
+        config: { claims_to_verify: ["exp"], key_claim_name: iss }
+      - name: rate-limiting
+        config: { minute: 60, policy: local, fault_tolerant: true }
+      - name: request-size-limiting
+        config: { allowed_payload_size: 1 }
+
+  # ----------------------------- payment-service -----------------------------
+  - name: payment-service
+    url: http://payment-service:3003
+    connect_timeout: 3000
+    read_timeout: 20000
+    retries: 0
+    routes:
+      # Route 1: API cho người dùng cuối -> BẮT BUỘC JWT
+      - name: payments-route
+        paths: ["/api/v1/payments"]
+        strip_path: false
+        plugins:
+          - name: jwt
+            config: { claims_to_verify: ["exp"], key_claim_name: iss }
+          - name: rate-limiting
+            config: { minute: 60, policy: local }
+
+      # Route 2: Webhook IPN của MoMo -> KHÔNG JWT (partner không có token của ta).
+      # Bảo mật bằng chữ ký HMAC ở payment-service + rate limit + IP allowlist.
+      - name: momo-ipn-route
+        paths: ["/api/v1/payments/momo/ipn"]
+        strip_path: false
+        methods: ["POST"]
+        plugins:
+          - name: rate-limiting
+            config: { minute: 600, policy: local, fault_tolerant: true }
+          - name: request-size-limiting
+            config: { allowed_payload_size: 1 }
+          # Production: bật allowlist theo dải IP MoMo công bố.
+          # - name: ip-restriction
+          #   config: { allow: ["118.69.0.0/16", "203.171.19.0/24"] }
+
+      # Route 3: redirect người dùng quay lại sau khi thanh toán
+      - name: momo-return-route
+        paths: ["/api/v1/payments/momo/return"]
+        strip_path: false
+        methods: ["GET"]
+
+  # --------------------------- notification-service --------------------------
+  - name: notification-service
+    url: http://notification-service:3005
+    routes:
+      - name: notifications-route
+        paths: ["/api/v1/notifications"]
+        strip_path: false
+        methods: ["GET", "OPTIONS"]
+    plugins:
+      - name: jwt
+        config: { claims_to_verify: ["exp"], key_claim_name: iss }
+
+# -----------------------------------------------------------------------------
+# Consumer đại diện cho token do realm "voltgo" phát hành.
+# key = giá trị claim "iss"; rsa_public_key = public key của realm.
+# -----------------------------------------------------------------------------
+consumers:
+  - username: keycloak-voltgo-realm
+    jwt_secrets:
+      - key: "http://localhost:8080/realms/voltgo"
+        algorithm: RS256
+        rsa_public_key: |
+          -----BEGIN PUBLIC KEY-----
+          MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArlMnqG6NuvlV+XJLLaxF
+          lo9gegEsn/w5HePyb4vQmNIXvpOaSvSO+xDDhTRjtlmWx7UibLTG3AX0YQCe/HLr
+          79YV0NiLkzUc0JhAYaxp5uJ01b6vUOMAHUkETwmR9fDEMNszZ98XBq/DT/bD4pId
+          DFJqzjvNLlz2xf5LkFOp2XxVxksckJ0VGzp9cLZ8kSL0UsP4k+A+ANW5jTqIrHFL
+          GKLEdLQ42YyuDUfJq9MZSZoheYIfHicPV+2nqD9yeMgig6qahDHocyV2+/Yf6evy
+          KADoxum8xUflpKA6FCGy/PCAb0wrqYsgxaKg+6+S1niDEFec9h0KwtMO1lJQJdhZ
+          GwIDAQAB
+          -----END PUBLIC KEY-----
+
+# ---------------------------- Plugin toàn cục --------------------------------
+plugins:
+  - name: correlation-id
+    config:
+      header_name: X-Correlation-ID
+      generator: uuid#counter
+      echo_downstream: true
+  - name: cors
+    config:
+      origins: ["*"]
+      methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+      headers: ["Accept", "Content-Type", "Authorization", "Idempotency-Key", "X-Correlation-ID"]
+      exposed_headers: ["X-Correlation-ID"]
+      credentials: true
+      max_age: 3600
+  - name: prometheus
+    config:
+      status_code_metrics: true
+      latency_metrics: true
+      upstream_health_metrics: true

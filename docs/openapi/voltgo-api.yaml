@@ -1,0 +1,625 @@
+openapi: 3.0.3
+info:
+  title: VoltGo Public API
+  version: "1.0.0"
+  description: |
+    API công khai của nền tảng đặt chỗ & thanh toán sạc xe điện VoltGo.
+    Toàn bộ endpoint đi qua Kong API Gateway tại `https://api.voltgo.example.com`.
+
+    ## Xác thực
+    Bearer JWT (RS256) do Keycloak realm `voltgo` phát hành.
+    Lấy token: `POST {issuer}/protocol/openid-connect/token`
+    Vai trò: `driver` (đặt chỗ, thanh toán) · `operator` (đối soát, hoàn tiền)
+
+    ## Quy ước chung
+    - Đơn vị tiền: **VND, số nguyên** (không có phần thập phân — tránh sai số dấu phẩy động).
+    - Thời gian: ISO-8601 UTC.
+    - Lỗi: RFC 7807 `application/problem+json`.
+    - Mọi phản hồi kèm header `X-Correlation-ID` để truy vết xuyên service.
+    - Thao tác tạo hỗ trợ header `Idempotency-Key` (khuyến nghị dùng UUID v4).
+
+    ## Rate limit (áp ở Kong)
+    | Nhóm endpoint | Giới hạn |
+    |---|---|
+    | `/stations`, `/connectors` | 300 req/phút |
+    | `/bookings`, `/payments`   | 60 req/phút  |
+    | `/payments/momo/ipn`       | 600 req/phút |
+  contact: { name: VoltGo Platform Team, email: platform@voltgo.io }
+  license: { name: MIT }
+
+servers:
+  - { url: "https://api.voltgo.example.com", description: Production (ALB → Kong) }
+  - { url: "http://localhost:8000", description: Local (Kong) }
+
+tags:
+  - { name: Stations, description: Tra cứu trạm và trụ sạc }
+  - { name: Bookings, description: Đặt chỗ - khởi động saga Book & Pay }
+  - { name: Payments, description: Thanh toán qua đối tác MoMo }
+  - { name: Webhooks, description: Endpoint dành cho đối tác gọi vào }
+  - { name: Notifications, description: Thông báo cho người dùng }
+
+security:
+  - bearerAuth: []
+
+paths:
+  /api/v1/stations:
+    get:
+      tags: [Stations]
+      summary: Tìm trạm sạc
+      description: Lọc theo thành phố, loại đầu sạc, hoặc bán kính quanh một toạ độ.
+      parameters:
+        - { name: city, in: query, schema: { type: string }, example: Hanoi }
+        - name: connectorType
+          in: query
+          schema: { type: string, enum: [CCS2, CHADEMO, TYPE2, GBT] }
+        - { name: lat, in: query, schema: { type: number, format: double }, example: 20.97 }
+        - { name: lng, in: query, schema: { type: number, format: double }, example: 105.75 }
+        - name: radiusKm
+          in: query
+          description: Chỉ có tác dụng khi truyền kèm lat & lng.
+          schema: { type: number, default: 10, maximum: 100 }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        "200":
+          description: Danh sách trạm
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Station" } }
+                  count: { type: integer }
+              example:
+                count: 1
+                items:
+                  - id: st_hn_aeon
+                    name: VoltGo Aeon Mall Hà Đông
+                    address: Dương Nội, Hà Đông
+                    city: Hanoi
+                    location: { latitude: 20.97, longitude: 105.748 }
+                    pricePerKwh: 4800
+                    currency: VND
+                    status: ACTIVE
+                    availableConnectors: 2
+                    totalConnectors: 2
+                    distanceKm: 0.21
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/v1/stations/{stationId}:
+    get:
+      tags: [Stations]
+      summary: Chi tiết trạm kèm danh sách trụ
+      parameters:
+        - { name: stationId, in: path, required: true, schema: { type: string }, example: st_hn_lotte }
+      responses:
+        "200":
+          description: Chi tiết trạm
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Station"
+                  - type: object
+                    properties:
+                      connectors: { type: array, items: { $ref: "#/components/schemas/Connector" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/connectors/{connectorId}:
+    get:
+      tags: [Stations]
+      summary: Trạng thái thời gian thực của một trụ sạc
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string }, example: cn_lotte_01 }
+      responses:
+        "200":
+          description: Thông tin trụ
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Connector" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/bookings:
+    post:
+      tags: [Bookings]
+      summary: Tạo booking và khởi tạo thanh toán MoMo
+      description: |
+        Khởi động Saga **Book & Pay**. Trong một lần gọi, hệ thống sẽ:
+        1. Giữ trụ sạc (`RESERVED`, TTL 15 phút)
+        2. Ghi booking trạng thái `PENDING_PAYMENT`
+        3. Gọi MoMo `POST /v2/gateway/api/create` và trả về `checkout.payUrl`
+
+        Nếu bước 3 thất bại, hệ thống **tự động bù trừ**: booking chuyển `CANCELLED`
+        và trụ được trả về `AVAILABLE`. Client chỉ cần đọc mã lỗi.
+
+        Trạng thái cuối cùng (`CONFIRMED`) **không** trả về ngay ở response này —
+        nó được xác nhận bất đồng bộ sau khi MoMo gửi IPN. Client nên polling
+        `GET /api/v1/bookings/{id}` hoặc lắng nghe push notification.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Chống tạo trùng khi client retry. Khuyến nghị UUID v4.
+          schema: { type: string, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateBookingRequest" }
+            example: { stationId: st_hn_lotte, connectorId: cn_lotte_01, estimatedKwh: 18.5 }
+      responses:
+        "201":
+          description: Booking đã tạo, chờ thanh toán
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreateBookingResponse" }
+              example:
+                booking:
+                  id: bkg_4cfeeeb06431409baaf8
+                  userId: 8f1c2e7a-...
+                  stationId: st_hn_lotte
+                  connectorId: cn_lotte_01
+                  estimatedKwh: 18.5
+                  pricePerKwh: 4500
+                  amount: 83250
+                  currency: VND
+                  status: PENDING_PAYMENT
+                  sagaState: PAYMENT_INITIATED
+                  paymentId: pay_9a1b...
+                payment: { id: pay_9a1b..., status: PENDING, amount: 83250, expiresAt: "2026-08-01T03:10:00Z" }
+                checkout:
+                  payUrl: "https://test-payment.momo.vn/v2/gateway/pay?t=..."
+                  deeplink: "momo://app?action=payWithApp&t=..."
+                  qrCodeUrl: "https://test-payment.momo.vn/v2/gateway/qr?t=..."
+                holdExpiresAt: "2026-08-01T03:15:00Z"
+        "200":
+          description: Idempotency-Key đã dùng — trả về booking đã tạo trước đó
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreateBookingResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: Trụ sạc đã được người khác giữ
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+              example:
+                type: "https://docs.voltgo.io/errors/CONFLICT"
+                title: CONFLICT
+                status: 409
+                detail: Trụ sạc đã được giữ bởi booking khác
+                instance: /api/v1/bookings
+                correlationId: 9f49587a-4d71-4bc9-8371-cc40d41067ac
+        "422": { $ref: "#/components/responses/Unprocessable" }
+        "503":
+          description: Đối tác thanh toán không khả dụng (circuit breaker đang mở)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+    get:
+      tags: [Bookings]
+      summary: Danh sách booking của người dùng hiện tại
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [PENDING_PAYMENT, CONFIRMED, CANCELLED, EXPIRED, IN_PROGRESS, COMPLETED, REFUNDED] }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        "200":
+          description: Danh sách booking
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Booking" } }
+                  count: { type: integer }
+
+  /api/v1/bookings/{bookingId}:
+    get:
+      tags: [Bookings]
+      summary: Chi tiết booking
+      description: Dùng để polling trạng thái sau khi người dùng thanh toán trên app MoMo.
+      parameters:
+        - { name: bookingId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Chi tiết booking
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Booking" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/bookings/{bookingId}/cancel:
+    post:
+      tags: [Bookings]
+      summary: Huỷ booking
+      description: |
+        - Booking `PENDING_PAYMENT` → huỷ ngay, trả trụ về `AVAILABLE`.
+        - Booking `CONFIRMED` (đã thu tiền) → đánh dấu `refundRequested=true`,
+          quy trình hoàn tiền qua MoMo được xử lý bất đồng bộ.
+      parameters:
+        - { name: bookingId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: { reason: { type: string, maxLength: 255 } }
+      responses:
+        "200":
+          description: Đã huỷ
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Booking"
+                  - type: object
+                    properties: { refundRequested: { type: boolean } }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422":
+          description: Không thể huỷ ở trạng thái hiện tại
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+
+  /api/v1/payments/{paymentId}:
+    get:
+      tags: [Payments]
+      summary: Chi tiết giao dịch thanh toán
+      parameters:
+        - { name: paymentId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Chi tiết giao dịch
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/payments/{paymentId}/sync:
+    post:
+      tags: [Payments]
+      summary: Ép đồng bộ trạng thái với MoMo
+      description: |
+        Gọi `POST /v2/gateway/api/query` sang MoMo và cập nhật trạng thái nội bộ
+        nếu lệch. Dùng cho đội vận hành khi xử lý khiếu nại. **Vai trò: operator.**
+      security: [{ bearerAuth: [operator] }]
+      parameters:
+        - { name: paymentId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: So sánh trạng thái nội bộ và phía đối tác
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  local: { $ref: "#/components/schemas/Payment" }
+                  partner:
+                    type: object
+                    properties:
+                      status: { type: string }
+                      resultCode: { type: integer }
+                      message: { type: string }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/payments/{paymentId}/refund:
+    post:
+      tags: [Payments]
+      summary: Hoàn tiền (toàn phần hoặc một phần)
+      description: "**Vai trò: operator.** Gọi `POST /v2/gateway/api/refund` sang MoMo."
+      security: [{ bearerAuth: [operator] }]
+      parameters:
+        - { name: paymentId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amount: { type: integer, description: "Bỏ trống = hoàn toàn bộ" }
+                reason: { type: string, maxLength: 255 }
+            example: { amount: 40000, reason: "Trụ sạc hỏng giữa phiên" }
+      responses:
+        "200":
+          description: Đã hoàn tiền
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+        "422":
+          description: Giao dịch không ở trạng thái hoàn được, hoặc số tiền vượt hạn mức
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "502":
+          description: MoMo từ chối lệnh hoàn tiền
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+
+  /api/v1/payments/{paymentId}/partner-logs:
+    get:
+      tags: [Payments]
+      summary: Nhật ký trao đổi với đối tác (phục vụ đối soát)
+      security: [{ bearerAuth: [operator] }]
+      parameters:
+        - { name: paymentId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Danh sách request/response đã trao đổi với MoMo (đã che secret)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/PartnerLogEntry" } }
+
+  /api/v1/payments/momo/ipn:
+    post:
+      tags: [Webhooks]
+      summary: "[MoMo → VoltGo] Webhook nhận kết quả thanh toán"
+      description: |
+        **Endpoint công khai — không yêu cầu JWT** (đối tác không sở hữu token của ta).
+
+        Các lớp bảo vệ:
+        1. Chữ ký `HMAC-SHA256` trên raw string theo thứ tự trường cố định, so sánh timing-safe
+        2. Đối chiếu `partnerCode` với cấu hình
+        3. Đối chiếu `amount` với bản ghi nội bộ (chống sửa số tiền)
+        4. Khử trùng lặp theo `sha256(orderId|transId|resultCode)` — MoMo gửi at-least-once
+        5. Rate limit + giới hạn kích thước body ở Kong; production bật IP allowlist
+
+        Phải phản hồi **HTTP 204** trong vòng **15 giây**, nên mọi xử lý nặng
+        được đẩy sang Kafka thay vì làm đồng bộ.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MoMoIpnPayload" }
+      responses:
+        "204": { description: Đã tiếp nhận (kể cả trường hợp trùng lặp bị bỏ qua) }
+        "403":
+          description: Chữ ký hoặc partnerCode không hợp lệ
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "404": { description: Không tìm thấy giao dịch tương ứng với orderId }
+        "422": { description: Số tiền trong IPN không khớp bản ghi nội bộ }
+
+  /api/v1/payments/momo/return:
+    get:
+      tags: [Webhooks]
+      summary: "[MoMo → Trình duyệt] Trang redirect sau thanh toán"
+      description: |
+        Chỉ để hiển thị. **Không dùng tham số trên URL này làm căn cứ ghi nhận
+        thanh toán** — chúng đến từ trình duyệt của người dùng nên có thể bị giả mạo.
+        Nguồn sự thật duy nhất là IPN đã xác thực chữ ký.
+      security: []
+      parameters:
+        - { name: orderId, in: query, schema: { type: string } }
+        - { name: resultCode, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: Thông tin hiển thị cho người dùng }
+
+  /api/v1/notifications:
+    get:
+      tags: [Notifications]
+      summary: Thông báo của người dùng hiện tại
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 30, maximum: 100 } }
+      responses:
+        "200":
+          description: Danh sách thông báo
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        template: { type: string, example: booking.confirmed }
+                        title: { type: string }
+                        body: { type: string }
+                        createdAt: { type: string, format: date-time }
+                  count: { type: integer }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT RS256 phát hành bởi Keycloak realm `voltgo`.
+
+  schemas:
+    Station:
+      type: object
+      properties:
+        id: { type: string, example: st_hn_lotte }
+        name: { type: string }
+        address: { type: string }
+        city: { type: string }
+        location:
+          type: object
+          properties:
+            latitude: { type: number, format: double }
+            longitude: { type: number, format: double }
+        pricePerKwh: { type: integer, description: "VND / kWh" }
+        currency: { type: string, enum: [VND] }
+        operatorId: { type: string }
+        status: { type: string, enum: [ACTIVE, MAINTENANCE, CLOSED] }
+        availableConnectors: { type: integer }
+        totalConnectors: { type: integer }
+        distanceKm: { type: number, description: "Chỉ có khi truy vấn kèm lat/lng" }
+
+    Connector:
+      type: object
+      properties:
+        id: { type: string, example: cn_lotte_01 }
+        stationId: { type: string }
+        code: { type: string, example: A1 }
+        connectorType: { type: string, enum: [CCS2, CHADEMO, TYPE2, GBT] }
+        powerKw: { type: integer }
+        status: { type: string, enum: [AVAILABLE, RESERVED, OCCUPIED, OUT_OF_SERVICE] }
+        pricePerKwh: { type: integer }
+
+    CreateBookingRequest:
+      type: object
+      required: [connectorId, estimatedKwh]
+      properties:
+        stationId: { type: string, description: "Tuỳ chọn; nếu có sẽ được kiểm tra khớp với connector" }
+        connectorId: { type: string }
+        startAt:
+          type: string
+          format: date-time
+          description: "Mặc định là hiện tại. Không cho phép quá khứ, tối đa 7 ngày tới."
+        estimatedKwh: { type: number, minimum: 0.1, maximum: 200 }
+
+    CreateBookingResponse:
+      type: object
+      properties:
+        booking: { $ref: "#/components/schemas/Booking" }
+        payment:
+          type: object
+          properties:
+            id: { type: string }
+            status: { type: string }
+            amount: { type: integer }
+            expiresAt: { type: string, format: date-time }
+        checkout:
+          type: object
+          description: Thông tin để chuyển người dùng sang MoMo
+          properties:
+            payUrl: { type: string, format: uri, description: "Mở trên web" }
+            deeplink: { type: string, description: "Mở app MoMo trên mobile" }
+            qrCodeUrl: { type: string, format: uri, description: "Hiển thị mã QR" }
+        holdExpiresAt: { type: string, format: date-time }
+        replayed: { type: boolean, description: "true nếu trả về từ Idempotency-Key" }
+
+    Booking:
+      type: object
+      properties:
+        id: { type: string, example: bkg_4cfeeeb06431409baaf8 }
+        userId: { type: string, format: uuid }
+        stationId: { type: string }
+        connectorId: { type: string }
+        startAt: { type: string, format: date-time }
+        estimatedKwh: { type: number }
+        pricePerKwh: { type: integer }
+        amount: { type: integer }
+        currency: { type: string, enum: [VND] }
+        status:
+          type: string
+          enum: [PENDING_PAYMENT, CONFIRMED, CANCELLED, EXPIRED, IN_PROGRESS, COMPLETED, REFUNDED]
+        sagaState:
+          type: string
+          description: Trạng thái nội bộ của saga (phục vụ vận hành)
+          enum: [CONNECTOR_RESERVED, PAYMENT_INITIATED, PAYMENT_CONFIRMED, COMPENSATED, REFUND_REQUESTED, REFUNDED]
+        paymentId: { type: string, nullable: true }
+        failureReason: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    Payment:
+      type: object
+      properties:
+        id: { type: string, example: pay_9a1b3c... }
+        bookingId: { type: string }
+        userId: { type: string }
+        amount: { type: integer }
+        currency: { type: string, enum: [VND] }
+        provider: { type: string, enum: [MOMO] }
+        status: { type: string, enum: [PENDING, SUCCEEDED, FAILED, EXPIRED, REFUNDED] }
+        orderId: { type: string, description: "Mã đơn hàng gửi sang MoMo, duy nhất toàn hệ thống" }
+        checkout:
+          type: object
+          nullable: true
+          description: Chỉ xuất hiện khi status = PENDING
+          properties:
+            payUrl: { type: string }
+            deeplink: { type: string }
+            qrCodeUrl: { type: string }
+        partnerTransId: { type: string, nullable: true, description: "transId do MoMo cấp" }
+        refundedAmount: { type: integer }
+        resultCode: { type: integer, nullable: true, description: "resultCode gốc từ MoMo" }
+        resultMessage: { type: string, nullable: true }
+        expiresAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    PartnerLogEntry:
+      type: object
+      properties:
+        id: { type: integer }
+        direction: { type: string, enum: [OUTBOUND, INBOUND] }
+        operation: { type: string, enum: [create, query, refund, ipn] }
+        http_status: { type: integer }
+        duration_ms: { type: integer }
+        created_at: { type: string, format: date-time }
+
+    MoMoIpnPayload:
+      type: object
+      required: [partnerCode, orderId, requestId, amount, resultCode, transId, signature]
+      properties:
+        partnerCode: { type: string, example: MOMOBKUN20180529 }
+        orderId: { type: string, example: VG1754012345678abc123 }
+        requestId: { type: string }
+        amount: { type: integer, example: 83250 }
+        orderInfo: { type: string }
+        orderType: { type: string, example: momo_wallet }
+        transId: { type: integer, format: int64, example: 4791534406284 }
+        resultCode:
+          type: integer
+          description: "0 = thành công · 1000/1001/9000 = đang xử lý · 1006 = người dùng huỷ · 1005 = hết hạn"
+          example: 0
+        message: { type: string }
+        payType: { type: string, example: qr }
+        responseTime: { type: integer, format: int64 }
+        extraData: { type: string, description: "Base64 JSON, VoltGo nhúng bookingId & userId" }
+        signature: { type: string, description: "HMAC-SHA256 hex" }
+
+    Problem:
+      type: object
+      description: RFC 7807 Problem Details
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string, example: CONFLICT }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        correlationId: { type: string, format: uuid }
+        errors: { type: object, additionalProperties: true }
+
+  responses:
+    BadRequest:
+      description: Dữ liệu đầu vào không hợp lệ
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    Unauthorized:
+      description: Thiếu hoặc sai JWT (Kong chặn tại edge)
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    Forbidden:
+      description: Không đủ quyền hoặc không sở hữu tài nguyên
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    NotFound:
+      description: Không tìm thấy tài nguyên
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    Conflict:
+      description: Xung đột trạng thái
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    Unprocessable:
+      description: Hợp lệ về cú pháp nhưng vi phạm quy tắc nghiệp vụ
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    TooManyRequests:
+      description: Vượt rate limit
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }

@@ -1,0 +1,19 @@
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData: { timeInterval: 15s }
+  - name: Elasticsearch
+    type: elasticsearch
+    access: proxy
+    url: http://elasticsearch:9200
+    database: "voltgo-*"
+    jsonData:
+      index: "voltgo-*"
+      timeField: "@timestamp"
+      esVersion: "8.0.0"
+      logMessageField: msg
+      logLevelField: level

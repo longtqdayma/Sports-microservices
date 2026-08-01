@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: voltgo-config, namespace: voltgo }
+data:
+  NODE_ENV: "production"
+  LOG_LEVEL: "info"
+  POSTGRES_HOST: "postgres.voltgo.svc.cluster.local"
+  POSTGRES_PORT: "5432"
+  KAFKA_BROKERS: "kafka.voltgo.svc.cluster.local:9092"
+  AUTH_MODE: "jwks"
+  OIDC_ISSUER: "https://auth.voltgo.example.com/realms/voltgo"
+  OIDC_JWKS_URI: "http://keycloak.voltgo.svc.cluster.local:8080/realms/voltgo/protocol/openid-connect/certs"
+  STATION_SERVICE_URL: "http://station-service.voltgo.svc.cluster.local:3001"
+  PAYMENT_SERVICE_URL: "http://payment-service.voltgo.svc.cluster.local:3003"
+  CONNECTOR_HOLD_SECONDS: "900"
+  PAYMENT_EXPIRE_SECONDS: "600"
+  RECONCILE_INTERVAL_MS: "30000"
+  RECONCILE_AFTER_SECONDS: "90"
+  MOMO_ENDPOINT: "http://momo-mock.voltgo.svc.cluster.local:3004"
+  MOMO_REQUEST_TYPE: "captureWallet"
+  MOMO_IPN_URL: "https://api.voltgo.example.com/api/v1/payments/momo/ipn"
+  MOMO_REDIRECT_URL: "https://api.voltgo.example.com/api/v1/payments/momo/return"
+  MOMO_TIMEOUT_MS: "8000"
+---
+# CẢNH BÁO: chỉ dùng cho demo. Trên AWS thật -> AWS Secrets Manager +
+# External Secrets Operator (hoặc Secrets Store CSI Driver), xem k8s/aws/README.md
+apiVersion: v1
+kind: Secret
+metadata: { name: voltgo-secrets, namespace: voltgo }
+type: Opaque
+stringData:
+  POSTGRES_USER: "voltgo"
+  POSTGRES_PASSWORD: "voltgo_pwd"
+  INTERNAL_API_KEY: "change-me-in-production"
+  MOMO_PARTNER_CODE: "MOMOBKUN20180529"
+  MOMO_ACCESS_KEY: "klm05TvNBzhg7h7j"
+  MOMO_SECRET_KEY: "at67qH6mk8w5Y1nAyMoYKMWACiEi2bsa"

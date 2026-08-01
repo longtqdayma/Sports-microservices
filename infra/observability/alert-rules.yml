@@ -1,0 +1,63 @@
+groups:
+  - name: voltgo-slo
+    rules:
+      # ---- Golden signals: latency, traffic, errors, saturation ----
+      - alert: HighApiErrorRate
+        expr: |
+          sum(rate(voltgo_http_request_duration_seconds_count{status=~"5.."}[5m])) by (service)
+          / sum(rate(voltgo_http_request_duration_seconds_count[5m])) by (service) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.service }} có tỉ lệ lỗi 5xx > 5%"
+
+      - alert: HighApiLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum(rate(voltgo_http_request_duration_seconds_bucket[5m])) by (le, service)) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} p95 latency > 1s"
+
+      # ---- Partner integration (MoMo) ----
+      - alert: MoMoPartnerSlow
+        expr: |
+          histogram_quantile(0.95,
+            sum(rate(voltgo_partner_call_duration_seconds_bucket{partner="momo"}[5m])) by (le, operation)) > 5
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Gọi MoMo ({{ $labels.operation }}) p95 > 5s — kiểm tra circuit breaker"
+
+      - alert: MoMoPartnerErrorSpike
+        expr: |
+          sum(rate(voltgo_partner_call_duration_seconds_count{partner="momo",outcome="error"}[5m])) > 0.2
+        for: 3m
+        labels: { severity: critical }
+        annotations:
+          summary: "Tỉ lệ lỗi khi gọi MoMo tăng đột biến"
+
+      - alert: PaymentFailureRateHigh
+        expr: |
+          sum(rate(voltgo_business_events_total{event="payment_settled",outcome="failed"}[10m]))
+          / clamp_min(sum(rate(voltgo_business_events_total{event="payment_settled"}[10m])), 0.001) > 0.3
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "Trên 30% giao dịch thất bại — nghi vấn sự cố phía partner"
+
+      # ---- Tính nhất quán dữ liệu ----
+      - alert: OutboxBacklogGrowing
+        expr: voltgo_outbox_pending_messages > 500
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} tồn đọng outbox — Kafka có thể đang lỗi"
+
+      - alert: ServiceDown
+        expr: up{job="voltgo-services"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.service }} không phản hồi scrape"

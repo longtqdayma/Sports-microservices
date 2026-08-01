@@ -1,0 +1,161 @@
+# =============================================================================
+# Platform layer: Postgres · Kafka (KRaft) · Keycloak
+# LƯU Ý KIẾN TRÚC: trong môi trường production trên AWS, ba thành phần này NÊN
+# dùng managed service (RDS PostgreSQL Multi-AZ, Amazon MSK, Keycloak trên EC2/
+# ECS hoặc Amazon Cognito). Manifest dưới đây phục vụ demo self-contained để
+# người chấm dựng được cluster đầy đủ chỉ với `kubectl apply`.
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: postgres-init, namespace: voltgo }
+data:
+  01-init.sql: |
+    -- Nội dung được nạp từ infra/db/01-init.sql qua script deploy.
+    -- kubectl create configmap postgres-init --from-file=infra/db/01-init.sql -n voltgo
+    SELECT 1;
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: postgres, namespace: voltgo }
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector: { matchLabels: { app.kubernetes.io/name: postgres } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: postgres, app.kubernetes.io/part-of: voltgo }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports: [{ name: pg, containerPort: 5432 }]
+          env:
+            - { name: POSTGRES_DB, value: postgres }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+            - name: POSTGRES_USER
+              valueFrom: { secretKeyRef: { name: voltgo-secrets, key: POSTGRES_USER } }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: voltgo-secrets, key: POSTGRES_PASSWORD } }
+          resources:
+            requests: { memory: 512Mi, cpu: 250m }
+            limits: { memory: 1Gi, cpu: 1000m }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d }
+          readinessProbe:
+            exec: { command: ["sh", "-c", "pg_isready -U $POSTGRES_USER"] }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+      volumes:
+        - name: init
+          configMap: { name: postgres-init }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: gp3          # EBS CSI driver
+        resources: { requests: { storage: 20Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: postgres, namespace: voltgo }
+spec:
+  clusterIP: None
+  selector: { app.kubernetes.io/name: postgres }
+  ports: [{ name: pg, port: 5432, targetPort: pg }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: kafka, namespace: voltgo }
+spec:
+  serviceName: kafka
+  replicas: 1                          # production: 3 broker, hoặc dùng Amazon MSK
+  selector: { matchLabels: { app.kubernetes.io/name: kafka } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: kafka, app.kubernetes.io/part-of: voltgo }
+    spec:
+      containers:
+        - name: kafka
+          image: bitnami/kafka:3.7
+          ports:
+            - { name: client, containerPort: 9092 }
+            - { name: controller, containerPort: 9093 }
+          env:
+            - { name: KAFKA_CFG_NODE_ID, value: "1" }
+            - { name: KAFKA_CFG_PROCESS_ROLES, value: "broker,controller" }
+            - { name: KAFKA_CFG_CONTROLLER_QUORUM_VOTERS, value: "1@kafka-0.kafka.voltgo.svc.cluster.local:9093" }
+            - { name: KAFKA_CFG_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093" }
+            - { name: KAFKA_CFG_ADVERTISED_LISTENERS, value: "PLAINTEXT://kafka.voltgo.svc.cluster.local:9092" }
+            - { name: KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT" }
+            - { name: KAFKA_CFG_CONTROLLER_LISTENER_NAMES, value: "CONTROLLER" }
+            - { name: KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1" }
+            - { name: KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "1" }
+            - { name: KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR, value: "1" }
+            - { name: KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE, value: "true" }
+            - { name: KAFKA_CFG_NUM_PARTITIONS, value: "3" }
+            - { name: ALLOW_PLAINTEXT_LISTENER, value: "yes" }
+          resources:
+            requests: { memory: 768Mi, cpu: 250m }
+            limits: { memory: 1536Mi, cpu: 1000m }
+          volumeMounts: [{ name: data, mountPath: /bitnami/kafka }]
+          readinessProbe:
+            tcpSocket: { port: client }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: gp3
+        resources: { requests: { storage: 20Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: kafka, namespace: voltgo }
+spec:
+  clusterIP: None
+  selector: { app.kubernetes.io/name: kafka }
+  ports: [{ name: client, port: 9092, targetPort: client }, { name: controller, port: 9093, targetPort: controller }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: keycloak, namespace: voltgo }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app.kubernetes.io/name: keycloak } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: keycloak, app.kubernetes.io/part-of: voltgo }
+    spec:
+      containers:
+        - name: keycloak
+          image: quay.io/keycloak/keycloak:25.0
+          args: ["start-dev", "--import-realm", "--health-enabled=true", "--metrics-enabled=true"]
+          ports: [{ name: http, containerPort: 8080 }, { name: mgmt, containerPort: 9000 }]
+          env:
+            - { name: KC_BOOTSTRAP_ADMIN_USERNAME, value: admin }
+            - { name: KC_BOOTSTRAP_ADMIN_PASSWORD, value: admin }
+            - { name: KC_HOSTNAME, value: "https://auth.voltgo.example.com" }
+            - { name: KC_HOSTNAME_BACKCHANNEL_DYNAMIC, value: "false" }
+            - { name: KC_PROXY_HEADERS, value: xforwarded }
+            - { name: KC_HTTP_ENABLED, value: "true" }
+          volumeMounts: [{ name: realm, mountPath: /opt/keycloak/data/import, readOnly: true }]
+          resources:
+            requests: { memory: 768Mi, cpu: 250m }
+            limits: { memory: 1536Mi, cpu: 1000m }
+          readinessProbe:
+            httpGet: { path: /health/ready, port: mgmt }
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 30
+      volumes:
+        - name: realm
+          configMap: { name: keycloak-realm }   # tạo từ infra/keycloak/realm-voltgo.json
+---
+apiVersion: v1
+kind: Service
+metadata: { name: keycloak, namespace: voltgo }
+spec:
+  selector: { app.kubernetes.io/name: keycloak }
+  ports: [{ name: http, port: 8080, targetPort: http }, { name: mgmt, port: 9000, targetPort: mgmt }]

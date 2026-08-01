@@ -1,0 +1,191 @@
+{
+  "realm": "voltgo",
+  "displayName": "VoltGo EV Charging",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "accessTokenLifespan": 1800,
+  "ssoSessionIdleTimeout": 3600,
+  "loginTheme": "keycloak",
+  "roles": {
+    "realm": [
+      {
+        "name": "driver",
+        "description": "Tai xe - dat cho va thanh toan"
+      },
+      {
+        "name": "operator",
+        "description": "Van hanh tram - quan ly booking, hoan tien"
+      },
+      {
+        "name": "admin",
+        "description": "Quan tri he thong"
+      }
+    ]
+  },
+  "groups": [
+    {
+      "name": "drivers",
+      "realmRoles": [
+        "driver"
+      ]
+    },
+    {
+      "name": "operators",
+      "realmRoles": [
+        "driver",
+        "operator"
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "driver01",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Nguyen",
+      "lastName": "Van A",
+      "email": "driver01@voltgo.io",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Passw0rd!",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "driver"
+      ]
+    },
+    {
+      "username": "driver02",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Tran",
+      "lastName": "Thi B",
+      "email": "driver02@voltgo.io",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Passw0rd!",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "driver"
+      ]
+    },
+    {
+      "username": "operator01",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Le",
+      "lastName": "Van C",
+      "email": "operator01@voltgo.io",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Passw0rd!",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "driver",
+        "operator"
+      ]
+    },
+    {
+      "username": "admin01",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Pham",
+      "lastName": "Quan Tri",
+      "email": "admin01@voltgo.io",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Passw0rd!",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "driver",
+        "operator",
+        "admin"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "voltgo-mobile",
+      "name": "VoltGo Mobile App",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "redirectUris": [
+        "http://localhost:*",
+        "voltgo://callback",
+        "https://app.voltgo.io/*"
+      ],
+      "webOrigins": [
+        "*"
+      ],
+      "protocolMappers": [
+        {
+          "name": "audience-voltgo-api",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "voltgo-api",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "voltgo-api",
+      "name": "VoltGo Backend API",
+      "enabled": true,
+      "publicClient": false,
+      "bearerOnly": false,
+      "secret": "voltgo-api-secret",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false
+    }
+  ],
+  "components": {
+    "org.keycloak.keys.KeyProvider": [
+      {
+        "name": "voltgo-rsa-static",
+        "providerId": "rsa",
+        "subComponents": {},
+        "config": {
+          "priority": [
+            "200"
+          ],
+          "enabled": [
+            "true"
+          ],
+          "active": [
+            "true"
+          ],
+          "algorithm": [
+            "RS256"
+          ],
+          "privateKey": [
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCuUyeobo26+VX5ckstrEWWj2B6ASyf/Dkd4/Jvi9CY0he+k5pK9I77EMOFNGO2WZbHtSJstMbcBfRhAJ78cuvv1hXQ2IuTNRzQmEBhrGnm4nTVvq9Q4wAdSQRPCZH18MQw2zNn3xcGr8NP9sPikh0MUmrOO80uXPbF/kuQU6nZfFXGSxyQnRUbOn1wtnyRIvRSw/iT4D4A1bmNOoiscUsYosR0tDjZjK4NR8mr0xlJmiF5gh8eJw9X7aeoP3J4yCKDqpqEMehzJXb79h/p6/IoAOjG6bzFR+WkoDoUIbL88IBvTCupiyDFoqD7r5LWeIMQV5z2HQrC0w7WUlAl2FkbAgMBAAECggEAS/5JEAZdt7ABGDSIbFkontlS8+y2IOoplgusQI9BOJWBr10WCm3xNKaarWNownHsppOidaQa+oiH/49vP1rz2oJH0VrNAbfKH273xfyM0A9RYmp1b7v9bUbK34+q9v1l8WxlTPc2SP5vFNlcjFUo35nAILZ2HCt/klFobHrkVL/DvkqG9Gc4VBhR92TkTUEoqh3GUx+3vMRl2aLunGDwWTwIhXjpIfaSYxJ1amNEQXlxZR13Dbs0DFKtdlq/cfmpn0xnBpzKevPrhQtLxRn4A6GOYP9bLVJ7/Ft7ZEGPaEmzD8VHe1ONaVXnmCQibZ1Y+jo8AjM8RpKaEIxa36w4RQKBgQDkfmx2dvgH7ak3I7VXWbbvVZJhhcfc6IwkaXV+36lubACD28IEPJedX8t8WI+JIgpfj1wXwWzxv+xV01mEmXO+XG1pcX9jqHXm6OW8RpA3zTAsvp1VLz62KC5CuAOxg18dQT7507lCwm6/yzK9/W4Gzi1uc+d3dZOQEk8DYaPITwKBgQDDT2KfdgN4xiyY4Tto8snefeeFsLiK2NF5PHCvdxzGb+LtfN+GtPKNlAjKf1AHzsztn7tjGDrXVVvPbFXBPfmekoGW7ZfWcpKUeE/Be8OEgU4VlY9u0NDljbePoBDfXiEs1GE1AHn4dM1oI+MP9pKYnRYMr/pVI6dsbAZjMvUjdQKBgQCsvOqwcGY4UDJx7fvk6n0C2JVORr3+wotX56Yc4WeMg/ert5Ioc8pG/imueqEgkex3q8B6cQ80f9xiUeJF/WBkFCne4h/lLnDbvUwYltvmY6e82+nDgXEOcrfuVoDsTR211yKN6cMPtj/VnP9iZFouqOXtr4/YXrnM3BqBuun/vwKBgEOAGju2U7jX9O3ZWekJkA8fQHcJ/p2uFadq5h8ecYl7fdhKQg6SVwnrUaZ6nbQ1Gso9XEwBQcTOMW7cqD6jJrRROgxpjQKGknZRpm7eUVJoRg5bpDjOXoQXmItA7NPl+l0+AWKKCZ1+8Ma/MGiB9WRdVhOIdmIacnCcXRDHucVJAoGAavk76QvLvMNJ0vobNtA++wSkQM1KElPHmp/iUjjfrpOk8240KTBy0NEqqi3kV9dv3WXnt/HgsNFcJytASuBNeUD0G35aF1FY0e7YGjcFs57H6GFIe5hufKdNwKS5wTDx7oEERjlIO1Dgb5VbV+qLPmzXyaoOBPqqRd+6TLo2poE="
+          ],
+          "certificate": [
+            "MIIDAzCCAeugAwIBAgIUDHz5hM+JsOG4DlBlkJ7oh6N1IdMwDQYJKoZIhvcNAQELBQAwETEPMA0GA1UEAwwGdm9sdGdvMB4XDTI2MDgwMTAyMDkzMloXDTM2MDcyOTAyMDkzMlowETEPMA0GA1UEAwwGdm9sdGdvMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArlMnqG6NuvlV+XJLLaxFlo9gegEsn/w5HePyb4vQmNIXvpOaSvSO+xDDhTRjtlmWx7UibLTG3AX0YQCe/HLr79YV0NiLkzUc0JhAYaxp5uJ01b6vUOMAHUkETwmR9fDEMNszZ98XBq/DT/bD4pIdDFJqzjvNLlz2xf5LkFOp2XxVxksckJ0VGzp9cLZ8kSL0UsP4k+A+ANW5jTqIrHFLGKLEdLQ42YyuDUfJq9MZSZoheYIfHicPV+2nqD9yeMgig6qahDHocyV2+/Yf6evyKADoxum8xUflpKA6FCGy/PCAb0wrqYsgxaKg+6+S1niDEFec9h0KwtMO1lJQJdhZGwIDAQABo1MwUTAdBgNVHQ4EFgQUzwzSr5mdP1zKkSvx02R8WP8XFUowHwYDVR0jBBgwFoAUzwzSr5mdP1zKkSvx02R8WP8XFUowDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAnjaoC6NBLfj2i1YIwUkM/jbFniAcYybRy2br/4YSvZF6HHUYHoFnQV7RTK6zw9wz5st4xXAn79nAQPowdkd0pdrsWbPxUQUrQXdEUa5MTEP1o7XUE1sV6cB/lA39bGClqqNloYudt9V0gxkJnIhnSqbS2llRIu1PSG8sG/tCVecLXwyJ5/nrU03Pr3o97JGefXjDn9x5WSNjgeec4xi3X15irfALs0bsKtvFpdtabJbcrIYwC6VYh6G27XWiw7TZLNqfnT+ezlVr1Hu6+OWnTbCGBiIh1Zo6sKmOgqPeXdUBXEMvUvTRUmGNBH7sN93nseuRgoaUdzkqxPtI3J6nwQ=="
+          ]
+        }
+      }
+    ]
+  }
+}
